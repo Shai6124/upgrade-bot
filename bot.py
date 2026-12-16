@@ -5,7 +5,9 @@
 Запуск: заполни .env (см. README.md) и выполни `python bot.py`.
 """
 
+import base64
 import os
+import requests
 import shutil
 import sqlite3
 import threading
@@ -44,6 +46,8 @@ MORNING_TIME = os.environ.get("MORNING_TIME", "08:00").strip()
 TZ_OFFSET = float(os.environ.get("TZ_OFFSET", "3"))
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 HF_REPO = os.environ.get("HF_REPO", "").strip()
+GH_TOKEN = os.environ.get("GH_TOKEN", "").strip()
+GH_BACKUP_REPO = os.environ.get("GH_BACKUP_REPO", "").strip()
 
 if not TOKEN:
     print("Нет токена. Создай файл .env с UPGRADE_BOT_TOKEN — инструкция в README.md")
@@ -107,63 +111,136 @@ def diary_add(chat_id, kind, text):
     mark_dirty()
 
 
-# ---------- облако (Hugging Face) ----------
+# ---------- облако: бэкапы прогресса ----------
+# Бэкенд выбирается по переменным окружения:
+#   GitHub: GH_TOKEN + GH_BACKUP_REPO (если пользуешься GitHub)
+#   Hugging Face: HF_TOKEN + HF_REPO
+# Без бэкендов бот тоже работает, но диск Render стирается при перезапуске.
 
 try:
     from huggingface_hub import HfApi, hf_hub_download
 except ImportError:
     HfApi = None
 
+GH_API = "https://api.github.com"
+
+
+def cloud_backend():
+    if GH_TOKEN and GH_BACKUP_REPO:
+        return "github"
+    if HF_TOKEN and HF_REPO and HfApi is not None:
+        return "hf"
+    return None
+
 
 def cloud_ready():
-    return bool(HF_TOKEN and HF_REPO and HfApi is not None)
+    return cloud_backend() is not None
+
+
+def gh_headers():
+    return {
+        "Authorization": f"token {GH_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "upgrade-bot",
+    }
+
+
+def gh_create_repo():
+    name = GH_BACKUP_REPO.split("/")[-1]
+    try:
+        r = requests.post(
+            f"{GH_API}/user/repos",
+            headers=gh_headers(),
+            json={"name": name, "private": True, "description": "Бэкапы бота «Апгрейд»"},
+            timeout=30,
+        )
+        # 201 — создан, 422 — уже существует: оба варианта нас устраивают
+        if r.status_code not in (201, 422):
+            print("github: репозиторий не создан:", r.status_code, r.text[:200])
+    except Exception as e:
+        print("github repo create failed:", e)
+
+
+def gh_upload_file(local_path, repo_path):
+    with open(local_path, "rb") as f:
+        content = base64.b64encode(f.read()).decode()
+    url = f"{GH_API}/repos/{GH_BACKUP_REPO}/contents/{repo_path}"
+    r = requests.get(url, headers=gh_headers(), timeout=30)
+    body = {"message": f"backup: {repo_path}", "content": content}
+    if r.status_code == 200:
+        body["sha"] = r.json().get("sha")  # файл уже есть — обновляем, а не создаём дубль
+    r = requests.put(url, headers=gh_headers(), json=body, timeout=60)
+    r.raise_for_status()
+
+
+def gh_restore_db():
+    r = requests.get(
+        f"{GH_API}/repos/{GH_BACKUP_REPO}/contents/upgrade.db", headers=gh_headers(), timeout=30
+    )
+    if r.status_code != 200:
+        return  # бэкапа ещё нет — обычный первый запуск
+    with open(DB_PATH, "wb") as f:
+        f.write(base64.b64decode(r.json()["content"]))
+    print("база восстановлена из GitHub")
 
 
 def cloud_init():
-    """Создаёт приватный датасет под бэкапы, если его ещё нет."""
-    if not cloud_ready():
-        return
-    try:
-        HfApi(token=HF_TOKEN).create_repo(HF_REPO, repo_type="dataset", private=True, exist_ok=True)
-    except Exception as e:
-        print("cloud init failed:", e)
+    if cloud_backend() == "github":
+        gh_create_repo()
+    elif cloud_backend() == "hf":
+        try:
+            HfApi(token=HF_TOKEN).create_repo(HF_REPO, repo_type="dataset", private=True, exist_ok=True)
+        except Exception as e:
+            print("cloud init failed:", e)
 
 
 def cloud_restore():
-    """Поднимает базу из облака на чистой машине — например, после редеплоя Space."""
-    if not cloud_ready() or os.path.exists(DB_PATH):
+    """Поднимает базу из облака на чистой машине: после редеплоя или переустановки."""
+    if os.path.exists(DB_PATH):
         return
-    try:
-        src = hf_hub_download(repo_id=HF_REPO, filename="upgrade.db", repo_type="dataset", token=HF_TOKEN)
-        shutil.copy(src, DB_PATH)
-        print("база восстановлена из облака")
-    except Exception:
-        pass  # в облаке ещё нет базы — обычный первый запуск
+    backend = cloud_backend()
+    if backend == "github":
+        try:
+            gh_restore_db()
+        except Exception as e:
+            print("restore failed:", e)
+    elif backend == "hf":
+        try:
+            src = hf_hub_download(repo_id=HF_REPO, filename="upgrade.db", repo_type="dataset", token=HF_TOKEN)
+            shutil.copy(src, DB_PATH)
+            print("база восстановлена из облака")
+        except Exception:
+            pass  # в облаке ещё нет базы — обычный первый запуск
 
 
 def cloud_upload_db():
-    if not cloud_ready():
-        return
-    HfApi(token=HF_TOKEN).upload_file(
-        path_or_fileobj=DB_PATH,
-        path_in_repo="upgrade.db",
-        repo_id=HF_REPO,
-        repo_type="dataset",
-    )
-
-
-def cloud_upload_voice(filepath, name):
-    if not cloud_ready():
-        return
-    try:
+    if cloud_backend() == "github":
+        gh_upload_file(DB_PATH, "upgrade.db")
+    elif cloud_backend() == "hf":
         HfApi(token=HF_TOKEN).upload_file(
-            path_or_fileobj=filepath,
-            path_in_repo=f"records/{name}",
+            path_or_fileobj=DB_PATH,
+            path_in_repo="upgrade.db",
             repo_id=HF_REPO,
             repo_type="dataset",
         )
-    except Exception as e:
-        print("voice upload failed:", e)
+
+
+def cloud_upload_voice(filepath, name):
+    if cloud_backend() == "github":
+        try:
+            gh_upload_file(filepath, f"records/{name}")
+        except Exception as e:
+            print("voice upload failed:", e)
+    elif cloud_backend() == "hf":
+        try:
+            HfApi(token=HF_TOKEN).upload_file(
+                path_or_fileobj=filepath,
+                path_in_repo=f"records/{name}",
+                repo_id=HF_REPO,
+                repo_type="dataset",
+            )
+        except Exception as e:
+            print("voice upload failed:", e)
 
 
 _dirty = threading.Event()
