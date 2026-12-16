@@ -1,0 +1,4 @@
+.env
+upgrade.db
+записи/
+__pycache__/

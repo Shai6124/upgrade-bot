@@ -1,0 +1,579 @@
+# -*- coding: utf-8 -*-
+"""
+Апгрейд-бот — ежедневные задания программы развития.
+
+Запуск: заполни .env (см. README.md) и выполни `python bot.py`.
+"""
+
+import os
+import shutil
+import sqlite3
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
+
+import telebot
+from telebot import types
+
+from curriculum import CHALLENGES, DAILY_SPEECH, MONOLOGUE_QUESTIONS, WEEKS
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "upgrade.db")
+RECORDS_DIR = os.path.join(BASE_DIR, "записи")
+
+
+# ---------- настройки из .env ----------
+
+def load_env(path):
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+load_env(os.path.join(BASE_DIR, ".env"))
+
+TOKEN = os.environ.get("UPGRADE_BOT_TOKEN", "").strip()
+START_DATE = os.environ.get("START_DATE", "2026-12-21").strip()
+MORNING_TIME = os.environ.get("MORNING_TIME", "08:00").strip()
+TZ_OFFSET = float(os.environ.get("TZ_OFFSET", "3"))
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+HF_REPO = os.environ.get("HF_REPO", "").strip()
+
+if not TOKEN:
+    print("Нет токена. Создай файл .env с UPGRADE_BOT_TOKEN — инструкция в README.md")
+    raise SystemExit(1)
+
+TZ = timezone(timedelta(hours=TZ_OFFSET))
+bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
+
+
+# ---------- база данных ----------
+
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS progress(
+               chat_id INTEGER, date TEXT,
+               code INTEGER DEFAULT 0, speech INTEGER DEFAULT 0, mind INTEGER DEFAULT 0,
+               PRIMARY KEY(chat_id, date))"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS diary(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               chat_id INTEGER, ts TEXT, kind TEXT, text TEXT)"""
+    )
+    con.execute("CREATE TABLE IF NOT EXISTS chats(chat_id INTEGER PRIMARY KEY, created TEXT)")
+    con.commit()
+    return con
+
+
+def get_row(chat_id, day):
+    con = db()
+    r = con.execute(
+        "SELECT * FROM progress WHERE chat_id=? AND date=?", (chat_id, day.isoformat())
+    ).fetchone()
+    if r is None:
+        return {"code": 0, "speech": 0, "mind": 0}
+    return {"code": r["code"], "speech": r["speech"], "mind": r["mind"]}
+
+
+def toggle_task(chat_id, day, task):
+    row = get_row(chat_id, day)
+    new = dict(row)
+    new[task] = 0 if row[task] else 1
+    con = db()
+    con.execute(
+        "INSERT OR REPLACE INTO progress(chat_id, date, code, speech, mind) VALUES(?,?,?,?,?)",
+        (chat_id, day.isoformat(), new["code"], new["speech"], new["mind"]),
+    )
+    con.commit()
+    mark_dirty()
+
+
+def diary_add(chat_id, kind, text):
+    con = db()
+    con.execute(
+        "INSERT INTO diary(chat_id, ts, kind, text) VALUES(?,?,?,?)",
+        (chat_id, datetime.now(TZ).isoformat(timespec="minutes"), kind, text),
+    )
+    con.commit()
+    mark_dirty()
+
+
+# ---------- облако (Hugging Face) ----------
+
+try:
+    from huggingface_hub import HfApi, hf_hub_download
+except ImportError:
+    HfApi = None
+
+
+def cloud_ready():
+    return bool(HF_TOKEN and HF_REPO and HfApi is not None)
+
+
+def cloud_init():
+    """Создаёт приватный датасет под бэкапы, если его ещё нет."""
+    if not cloud_ready():
+        return
+    try:
+        HfApi(token=HF_TOKEN).create_repo(HF_REPO, repo_type="dataset", private=True, exist_ok=True)
+    except Exception as e:
+        print("cloud init failed:", e)
+
+
+def cloud_restore():
+    """Поднимает базу из облака на чистой машине — например, после редеплоя Space."""
+    if not cloud_ready() or os.path.exists(DB_PATH):
+        return
+    try:
+        src = hf_hub_download(repo_id=HF_REPO, filename="upgrade.db", repo_type="dataset", token=HF_TOKEN)
+        shutil.copy(src, DB_PATH)
+        print("база восстановлена из облака")
+    except Exception:
+        pass  # в облаке ещё нет базы — обычный первый запуск
+
+
+def cloud_upload_db():
+    if not cloud_ready():
+        return
+    HfApi(token=HF_TOKEN).upload_file(
+        path_or_fileobj=DB_PATH,
+        path_in_repo="upgrade.db",
+        repo_id=HF_REPO,
+        repo_type="dataset",
+    )
+
+
+def cloud_upload_voice(filepath, name):
+    if not cloud_ready():
+        return
+    try:
+        HfApi(token=HF_TOKEN).upload_file(
+            path_or_fileobj=filepath,
+            path_in_repo=f"records/{name}",
+            repo_id=HF_REPO,
+            repo_type="dataset",
+        )
+    except Exception as e:
+        print("voice upload failed:", e)
+
+
+_dirty = threading.Event()
+
+
+def mark_dirty():
+    _dirty.set()
+
+
+def backup_loop():
+    """Копит изменения и бэкапит базу в облако: скоро после правок и раз в сутки."""
+    if not cloud_ready():
+        return
+    last = 0.0
+    while True:
+        time.sleep(60)
+        now = time.time()
+        if not _dirty.is_set() and now - last < 86400:
+            continue
+        try:
+            cloud_upload_db()
+            _dirty.clear()
+            last = now
+        except Exception as e:
+            print("backup failed:", e)
+
+
+def done_map(chat_id):
+    con = db()
+    rows = con.execute(
+        "SELECT date, code+speech+mind AS total FROM progress WHERE chat_id=?", (chat_id,)
+    ).fetchall()
+    return {r["date"]: r["total"] > 0 for r in rows}
+
+
+def streak(chat_id):
+    done = done_map(chat_id)
+    day = date.today()
+    if not done.get(day.isoformat()):
+        day -= timedelta(days=1)
+    n = 0
+    while done.get(day.isoformat()):
+        n += 1
+        day -= timedelta(days=1)
+    return n
+
+
+def week_counts(chat_id):
+    monday = date.today() - timedelta(days=date.today().weekday())
+    con = db()
+    rows = con.execute(
+        "SELECT code, speech, mind FROM progress WHERE chat_id=? AND date>=?",
+        (chat_id, monday.isoformat()),
+    ).fetchall()
+    return {
+        "code": sum(r["code"] for r in rows),
+        "speech": sum(r["speech"] for r in rows),
+        "mind": sum(r["mind"] for r in rows),
+    }
+
+
+# ---------- недели и расписание ----------
+
+def week_index(today=None):
+    start = date.fromisoformat(START_DATE)
+    today = today or date.today()
+    if today < start:
+        return 0
+    return min((today - start).days // 7 + 1, 26)
+
+
+def month_of(week):
+    if week <= 0:
+        return 0
+    return min(6, (week - 1) // 4 + 1)
+
+
+def day_question():
+    start = date.fromisoformat(START_DATE)
+    idx = max(0, (date.today() - start).days)
+    return MONOLOGUE_QUESTIONS[idx % len(MONOLOGUE_QUESTIONS)]
+
+
+def week_words():
+    return WEEKS[week_index()].get("words", [])
+
+
+# ---------- тексты ----------
+
+def fmt_today():
+    week = week_index()
+    wk = WEEKS[week]
+    lines = [
+        f"<b>📅 Неделя {week} · {wk['dates']} — {wk['theme']}</b>",
+        "",
+        "<b>💻 Код (30 мин)</b>",
+        wk["code"],
+        f"Цель: {wk['code_result']}",
+        "",
+        "<b>🎤 Речь (10 мин)</b>",
+        DAILY_SPEECH[date.today().weekday()],
+        f"Навык недели: {wk['speech']}",
+        "",
+        "<b>📚 Кругозор (15–20 мин)</b>",
+        f"Читать: {wk['read']}",
+    ]
+    if wk.get("watch"):
+        lines.append(f"Посмотреть: {wk['watch']}")
+    if wk.get("words"):
+        lines.append("Слова недели: /words")
+    lines += ["", f"🎙 Вопрос для монолога: {day_question()}"]
+    return "\n".join(lines)
+
+
+def fmt_week(week):
+    wk = WEEKS[week]
+    lines = [
+        f"<b>Неделя {week} · {wk['dates']} — {wk['theme']}</b>",
+        "",
+        f"💻 Код: {wk['code']}",
+        f"Цель: {wk['code_result']}",
+        f"🎤 Навык недели: {wk['speech']}",
+        f"📚 Читать: {wk['read']}",
+    ]
+    if wk.get("watch"):
+        lines.append(f"🎬 Посмотреть: {wk['watch']}")
+    if wk.get("story"):
+        lines.append(f"💡 История для разговора: {wk['story']}")
+    if wk.get("words"):
+        lines.append("🔤 Слова недели: /words")
+    return "\n".join(lines)
+
+
+def fmt_report(chat_id):
+    counts = week_counts(chat_id)
+    total = sum(done_map(chat_id).values())
+    con = db()
+    diary_n = con.execute(
+        "SELECT COUNT(*) AS n FROM diary WHERE chat_id=?", (chat_id,)
+    ).fetchone()["n"]
+    lines = [
+        "<b>📊 Прогресс</b>",
+        f"🔥 Серия: {streak(chat_id)} дн. подряд",
+        f"На этой неделе: код {counts['code']}, речь {counts['speech']}, кругозор {counts['mind']}",
+        f"Всего дней с занятиями: {total}",
+        f"Записей в дневнике: {diary_n}",
+    ]
+    challenge = CHALLENGES.get(month_of(week_index()))
+    if challenge:
+        lines += ["", f"🏆 Испытание месяца: {challenge}"]
+    return "\n".join(lines)
+
+
+HELP = (
+    "Привет! Я бот программы «Апгрейд».\n\n"
+    "/today — задание дня\n"
+    "/done — отметить выполненное\n"
+    "/week — тема недели\n"
+    "/words — слова недели с переводом\n"
+    "/story — факт для разговора\n"
+    "/question — тема для монолога\n"
+    "/quiz — проверка слов недели\n"
+    "/diary записать — строка в дневник (или просто пришли голосовое)\n"
+    "/report — прогресс и серия дней\n"
+    "/month — испытание текущего месяца\n\n"
+    "Главное правило: не пропускать два дня подряд."
+)
+
+
+# ---------- клавиатура отметок ----------
+
+def done_markup(chat_id):
+    row = get_row(chat_id, date.today())
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for task, emoji, label in (
+        ("code", "💻", "Код"),
+        ("speech", "🎤", "Речь"),
+        ("mind", "📚", "Кругозор"),
+    ):
+        mark = "✅" if row[task] else "⬜"
+        kb.add(types.InlineKeyboardButton(text=f"{mark} {emoji} {label}", callback_data=f"toggle:{task}"))
+    return kb
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("toggle:"))
+def on_toggle(call):
+    task = call.data.split(":")[1]
+    chat_id = call.message.chat.id
+    toggle_task(chat_id, date.today(), task)
+    bot.answer_callback_query(call.id, "Записал.")
+    bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=done_markup(chat_id))
+
+
+# ---------- команды ----------
+
+@bot.message_handler(commands=["start", "help"])
+def cmd_start(message):
+    con = db()
+    con.execute(
+        "INSERT OR IGNORE INTO chats(chat_id, created) VALUES(?,?)",
+        (message.chat.id, datetime.now(TZ).isoformat()),
+    )
+    con.commit()
+    bot.reply_to(message, HELP)
+
+
+@bot.message_handler(commands=["today"])
+def cmd_today(message):
+    bot.send_message(message.chat.id, fmt_today(), reply_markup=done_markup(message.chat.id))
+
+
+@bot.message_handler(commands=["done"])
+def cmd_done(message):
+    bot.send_message(message.chat.id, "Что уже сделано сегодня?", reply_markup=done_markup(message.chat.id))
+
+
+@bot.message_handler(commands=["week"])
+def cmd_week(message):
+    bot.reply_to(message, fmt_week(week_index()))
+
+
+@bot.message_handler(commands=["words"])
+def cmd_words(message):
+    words = week_words()
+    if not words:
+        bot.reply_to(message, "На этой неделе слов нет.")
+        return
+    text = "<b>Слова недели:</b>\n" + "\n".join(f"• {en} — {ru}" for en, ru in words)
+    bot.reply_to(message, text)
+
+
+@bot.message_handler(commands=["story"])
+def cmd_story(message):
+    story = WEEKS[week_index()].get("story") or "—"
+    bot.reply_to(message, f"💡 {story}")
+
+
+@bot.message_handler(commands=["question"])
+def cmd_question(message):
+    bot.reply_to(message, f"🎙 {day_question()}")
+
+
+@bot.message_handler(commands=["month"])
+def cmd_month(message):
+    challenge = CHALLENGES.get(month_of(week_index()))
+    if challenge:
+        bot.reply_to(message, f"🏆 Испытание месяца: {challenge}")
+    else:
+        bot.reply_to(message, "Программа ещё не началась — идёт подготовительная неделя.")
+
+
+@bot.message_handler(commands=["report"])
+def cmd_report(message):
+    bot.reply_to(message, fmt_report(message.chat.id))
+
+
+@bot.message_handler(commands=["diary"])
+def cmd_diary(message):
+    parts = (message.text or "").split(maxsplit=1)
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if not rest:
+        bot.reply_to(message, "Пример: /diary сегодня было тяжело, но код осилил")
+        return
+    diary_add(message.chat.id, "запись", rest)
+    bot.reply_to(message, "📓 Записал.")
+
+
+# ---------- квиз по словам ----------
+
+QUIZ = {}
+
+
+def norm(text):
+    return (text or "").strip().lower().removeprefix("to ")
+
+
+@bot.message_handler(commands=["quiz"])
+def cmd_quiz(message):
+    words = week_words()
+    if not words:
+        bot.reply_to(message, "На этой неделе слов нет — читай план.")
+        return
+    QUIZ[message.chat.id] = {"i": 0, "score": 0}
+    ask_quiz_word(message.chat.id)
+
+
+def ask_quiz_word(chat_id):
+    state = QUIZ[chat_id]
+    words = week_words()
+    _, ru = words[state["i"]]
+    bot.send_message(chat_id, f"Как по-английски: <b>{ru}</b>?")
+
+
+def quiz_answer(message):
+    state = QUIZ.get(message.chat.id)
+    if state is None:
+        return
+    words = week_words()
+    en, ru = words[state["i"]]
+    ok = norm(message.text) == norm(en)
+    if ok:
+        state["score"] += 1
+        reply = "✅ Верно."
+    else:
+        reply = f"❌ Правильно: {en}"
+    state["i"] += 1
+    if state["i"] >= len(words):
+        bot.reply_to(message, reply + f"\n\nИтог: {state['score']} из {len(words)}.")
+        diary_add(message.chat.id, "квиз", f"{state['score']}/{len(words)}")
+        del QUIZ[message.chat.id]
+    else:
+        bot.reply_to(message, reply)
+        ask_quiz_word(message.chat.id)
+
+
+# ---------- голосовые сообщения ----------
+
+@bot.message_handler(content_types=["voice"])
+def on_voice(message):
+    try:
+        info = bot.get_file(message.voice.file_id)
+        data = bot.download_file(info.file_path)
+        os.makedirs(RECORDS_DIR, exist_ok=True)
+        name = datetime.now(TZ).strftime("%Y-%m-%d_%H%M.ogg")
+        with open(os.path.join(RECORDS_DIR, name), "wb") as f:
+            f.write(data)
+        if not get_row(message.chat.id, date.today())["speech"]:
+            toggle_task(message.chat.id, date.today(), "speech")
+        diary_add(message.chat.id, "голос", name)
+        cloud_upload_voice(os.path.join(RECORDS_DIR, name), name)
+        bot.reply_to(message, f"🎙 Записал: {name}. Речь на сегодня засчитана.")
+    except Exception as e:
+        bot.reply_to(message, f"Не получилось сохранить запись: {e}")
+
+
+# ---------- всё остальное ----------
+
+@bot.message_handler(func=lambda m: True, content_types=["text"])
+def any_text(message):
+    chat_id = message.chat.id
+    text = (message.text or "").strip()
+    if chat_id in QUIZ and not text.startswith("/"):
+        quiz_answer(message)
+        return
+    bot.reply_to(message, "Команды: /today, /done, /report, /help")
+
+
+# ---------- утреннее напоминание ----------
+
+def all_chats():
+    con = db()
+    return [r["chat_id"] for r in con.execute("SELECT chat_id FROM chats").fetchall()]
+
+
+def morning_msg():
+    week = week_index()
+    wk = WEEKS[week]
+    lines = [f"☀️ Доброе утро. Неделя {week}: {wk['theme']}."]
+    words = wk.get("words")
+    if words:
+        en, ru = words[date.today().day % len(words)]
+        lines.append(f"Слово дня: {en} — {ru}.")
+    lines.append("Задания дня: /today")
+    return "\n".join(lines)
+
+
+def morning_loop():
+    sent = None
+    while True:
+        time.sleep(30)
+        try:
+            now = datetime.now(TZ)
+            if now.strftime("%H:%M") == MORNING_TIME and now.date() != sent:
+                sent = now.date()
+                text = morning_msg()
+                for chat_id in all_chats():
+                    try:
+                        bot.send_message(chat_id, text)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+
+def web_loop():
+    """Хостинги вроде Hugging Face Spaces ждут открытый порт — держим простой HTTP-ответ."""
+    port = int(os.environ.get("PORT", "7860"))
+
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"upgrade bot is running")
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    except OSError as e:
+        print(f"порт {port} не поднялся (не критично): {e}")
+
+
+if __name__ == "__main__":
+    cloud_init()
+    cloud_restore()
+    threading.Thread(target=web_loop, daemon=True).start()
+    threading.Thread(target=morning_loop, daemon=True).start()
+    threading.Thread(target=backup_loop, daemon=True).start()
+    print("Bot is running. Press Ctrl+C to stop.")
+    bot.infinity_polling(skip_pending=True)

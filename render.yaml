@@ -1,0 +1,22 @@
+# Blueprint для render.com: New → Blueprint → подключи репозиторий с этим файлом.
+# Значения с sync: false задаются в дашборде Render (Environment).
+
+services:
+  - type: web
+    name: apgrade-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: UPGRADE_BOT_TOKEN
+        sync: false
+      - key: HF_TOKEN
+        sync: false
+      - key: HF_REPO
+        sync: false
+      - key: MORNING_TIME
+        sync: false
+      - key: TZ_OFFSET
+        sync: false
+      - key: START_DATE
+        sync: false
