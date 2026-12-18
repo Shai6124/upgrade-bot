@@ -430,9 +430,13 @@ def done_markup(chat_id):
 def on_toggle(call):
     task = call.data.split(":")[1]
     chat_id = call.message.chat.id
+    before = get_row(chat_id, date.today())
     toggle_task(chat_id, date.today(), task)
-    bot.answer_callback_query(call.id, "Записал.")
+    after = get_row(chat_id, date.today())
+    bot.answer_callback_query(call.id, "Записал." if after[task] else "Убрал отметку.")
     bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=done_markup(chat_id))
+    if all(after.values()) and not all(before.values()):
+        bot.send_message(chat_id, f"🔥 День закрыт! Серия: {streak(chat_id)} дн. подряд.")
 
 
 # ---------- команды ----------
