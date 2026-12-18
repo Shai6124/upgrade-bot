@@ -48,6 +48,7 @@ HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 HF_REPO = os.environ.get("HF_REPO", "").strip()
 GH_TOKEN = os.environ.get("GH_TOKEN", "").strip()
 GH_BACKUP_REPO = os.environ.get("GH_BACKUP_REPO", "").strip()
+WEB_URL = os.environ.get("WEB_URL", "").strip()
 
 if not TOKEN:
     print("Нет токена. Создай файл .env с UPGRADE_BOT_TOKEN — инструкция в README.md")
@@ -646,11 +647,25 @@ def web_loop():
         print(f"порт {port} не поднялся (не критично): {e}")
 
 
+def keepalive_loop():
+    """Самопинг каждые 10 минут — приём торгового бота: бесплатный Render
+    усыпляет сервисы без заходов, а здесь заходы есть всегда."""
+    while True:
+        time.sleep(600)
+        try:
+            requests.get(WEB_URL, timeout=30)
+        except Exception as e:
+            print("keepalive failed:", e)
+
+
 if __name__ == "__main__":
     cloud_init()
     cloud_restore()
     threading.Thread(target=web_loop, daemon=True).start()
     threading.Thread(target=morning_loop, daemon=True).start()
     threading.Thread(target=backup_loop, daemon=True).start()
+    if WEB_URL:
+        threading.Thread(target=keepalive_loop, daemon=True).start()
+        print("keepalive on:", WEB_URL)
     print("Bot is running. Press Ctrl+C to stop.")
     bot.infinity_polling(skip_pending=True)

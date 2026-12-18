@@ -14,6 +14,10 @@ services:
         sync: false
       - key: GH_BACKUP_REPO
         sync: false
+      # Публичный адрес сервиса — включает самопинг против «сна» (как у торгового бота).
+      # Для уже созданного сервиса upgrade-bot-3hr8 значение такое:
+      - key: WEB_URL
+        sync: false
       - key: HF_TOKEN
         sync: false
       - key: HF_REPO
