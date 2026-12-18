@@ -668,4 +668,13 @@ if __name__ == "__main__":
         threading.Thread(target=keepalive_loop, daemon=True).start()
         print("keepalive on:", WEB_URL)
     print("Bot is running. Press Ctrl+C to stop.")
-    bot.infinity_polling(skip_pending=True)
+    # 409 (конфликт за токен) и 401 (кривой токен) больше не убивают процесс:
+    # после рестарта Render висящий запрос Telegram живёт ещё до минуты, и бот,
+    # который умирает от 409, попадает в карусель «перезапуск → 409 → смерть».
+    # Вместо этого — подождать и переподключиться.
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True)
+        except Exception as e:
+            print("polling упал, пробую снова через минуту:", e)
+            time.sleep(60)
