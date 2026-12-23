@@ -400,10 +400,10 @@ HELP = (
     "/today — задание дня\n"
     "/done — отметить выполненное\n"
     "/week — тема недели\n"
-    "/words — слова недели с переводом\n"
+    "/words — слова недели с толкованием\n"
+    "/word — слово дня: использовать вживую, а не запомнить\n"
     "/story — факт для разговора\n"
     "/question — тема для монолога\n"
-    "/quiz — проверка слов недели\n"
     "/diary записать — строка в дневник (или просто пришли голосовое)\n"
     "/report — прогресс и серия дней\n"
     "/month — испытание текущего месяца\n\n"
@@ -473,7 +473,7 @@ def cmd_words(message):
     if not words:
         bot.reply_to(message, "На этой неделе слов нет.")
         return
-    text = "<b>Слова недели:</b>\n" + "\n".join(f"• {en} — {ru}" for en, ru in words)
+    text = "<b>Слова недели:</b>\n" + "\n".join(f"• {word} — {meaning}" for word, meaning in words)
     bot.reply_to(message, text)
 
 
@@ -513,52 +513,21 @@ def cmd_diary(message):
     bot.reply_to(message, "📓 Записал.")
 
 
-# ---------- квиз по словам ----------
-
-QUIZ = {}
+# ---------- слово дня ----------
 
 
-def norm(text):
-    return (text or "").strip().lower().removeprefix("to ")
-
-
-@bot.message_handler(commands=["quiz"])
-def cmd_quiz(message):
+@bot.message_handler(commands=["word"])
+def cmd_word(message):
     words = week_words()
     if not words:
-        bot.reply_to(message, "На этой неделе слов нет — читай план.")
+        bot.reply_to(message, "На этой неделе слов нет.")
         return
-    QUIZ[message.chat.id] = {"i": 0, "score": 0}
-    ask_quiz_word(message.chat.id)
-
-
-def ask_quiz_word(chat_id):
-    state = QUIZ[chat_id]
-    words = week_words()
-    _, ru = words[state["i"]]
-    bot.send_message(chat_id, f"Как по-английски: <b>{ru}</b>?")
-
-
-def quiz_answer(message):
-    state = QUIZ.get(message.chat.id)
-    if state is None:
-        return
-    words = week_words()
-    en, ru = words[state["i"]]
-    ok = norm(message.text) == norm(en)
-    if ok:
-        state["score"] += 1
-        reply = "✅ Верно."
-    else:
-        reply = f"❌ Правильно: {en}"
-    state["i"] += 1
-    if state["i"] >= len(words):
-        bot.reply_to(message, reply + f"\n\nИтог: {state['score']} из {len(words)}.")
-        diary_add(message.chat.id, "квиз", f"{state['score']}/{len(words)}")
-        del QUIZ[message.chat.id]
-    else:
-        bot.reply_to(message, reply)
-        ask_quiz_word(message.chat.id)
+    word, meaning = words[date.today().day % len(words)]
+    bot.reply_to(
+        message,
+        f"🔤 Слово дня: <b>{word}</b> — {meaning}.\n"
+        "Задача: использовать его сегодня вживую, а не просто запомнить.",
+    )
 
 
 # ---------- голосовые сообщения ----------
@@ -585,11 +554,6 @@ def on_voice(message):
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def any_text(message):
-    chat_id = message.chat.id
-    text = (message.text or "").strip()
-    if chat_id in QUIZ and not text.startswith("/"):
-        quiz_answer(message)
-        return
     bot.reply_to(message, "Команды: /today, /done, /report, /help")
 
 
