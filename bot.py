@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Апгрейд-бот, версия 3: трейдинг, темы без дедлайнов, разделы с закреплением.
+Апгрейд-бот, версия 3.1: трейдинг без дедлайнов, темы с разделами,
+очередь книг и вдалбливание слов.
 
 Запуск: заполни .env (см. README.md) и выполни `python bot.py`.
 """
@@ -76,12 +77,23 @@ def db():
     )
     con.execute("CREATE TABLE IF NOT EXISTS chats(chat_id INTEGER PRIMARY KEY, created TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS topic(chat_id INTEGER PRIMARY KEY, idx INTEGER)")
+    con.execute("CREATE TABLE IF NOT EXISTS reading(chat_id INTEGER PRIMARY KEY, idx INTEGER)")
     con.execute(
         """CREATE TABLE IF NOT EXISTS sections(
                chat_id INTEGER, topic INTEGER,
                theory INTEGER DEFAULT 0, practice INTEGER DEFAULT 0,
                reading INTEGER DEFAULT 0, words INTEGER DEFAULT 0,
                PRIMARY KEY(chat_id, topic))"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS word_queue(
+               chat_id INTEGER, word TEXT, meaning TEXT,
+               PRIMARY KEY(chat_id, word))"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS words_done(
+               chat_id INTEGER, word TEXT,
+               PRIMARY KEY(chat_id, word))"""
     )
     con.commit()
     return con
@@ -311,15 +323,7 @@ def backup_loop():
             print("backup failed:", e)
 
 
-# ---------- темы и разделы (дедлайнов нет) ----------
-
-SECTION_KEYS = (
-    ("theory", "📈 Теория"),
-    ("practice", "💰 Виртуальные сделки"),
-    ("reading", "📖 Чтение"),
-    ("words", "🔤 Слова"),
-)
-
+# ---------- темы (дедлайнов нет) ----------
 
 def current_topic(chat_id):
     con = db()
@@ -334,6 +338,7 @@ def set_topic(chat_id, idx):
     con.execute("INSERT OR REPLACE INTO topic(chat_id, idx) VALUES(?,?)", (chat_id, idx))
     con.commit()
     mark_dirty()
+    ensure_words(chat_id)
 
 
 def get_sections(chat_id, topic):
@@ -364,10 +369,6 @@ def toggle_section(chat_id, topic, key):
     return new
 
 
-def topic_words(chat_id):
-    return WEEKS[current_topic(chat_id)].get("words", [])
-
-
 def challenge_of(chat_id):
     return CHALLENGES.get(min(6, (current_topic(chat_id) - 1) // 4 + 1))
 
@@ -378,11 +379,98 @@ def day_question():
     return MONOLOGUE_QUESTIONS[idx % len(MONOLOGUE_QUESTIONS)]
 
 
+# ---------- очередь книг: прочитал — сразу следующая ----------
+
+def current_reading(chat_id):
+    con = db()
+    r = con.execute("SELECT idx FROM reading WHERE chat_id=?", (chat_id,)).fetchone()
+    if r is None:
+        return 1
+    return max(1, min(r["idx"], len(WEEKS)))
+
+
+def advance_reading(chat_id):
+    idx = min(len(WEEKS), current_reading(chat_id) + 1)
+    con = db()
+    con.execute("INSERT OR REPLACE INTO reading(chat_id, idx) VALUES(?,?)", (chat_id, idx))
+    con.commit()
+    mark_dirty()
+    return idx
+
+
+# ---------- очередь слов: вдалбливаем, пока не используешь ----------
+
+def ensure_words(chat_id):
+    """Слова текущей темы стоят в очереди, пока не помечены выученными."""
+    topic = current_topic(chat_id)
+    con = db()
+    for word, meaning in WEEKS[topic].get("words", []):
+        done = con.execute(
+            "SELECT 1 FROM words_done WHERE chat_id=? AND word=?", (chat_id, word)
+        ).fetchone()
+        in_queue = con.execute(
+            "SELECT 1 FROM word_queue WHERE chat_id=? AND word=?", (chat_id, word)
+        ).fetchone()
+        if not done and not in_queue:
+            con.execute(
+                "INSERT INTO word_queue(chat_id, word, meaning) VALUES(?,?,?)",
+                (chat_id, word, meaning),
+            )
+    con.commit()
+
+
+def first_pending(chat_id):
+    ensure_words(chat_id)
+    con = db()
+    r = con.execute(
+        "SELECT word, meaning FROM word_queue WHERE chat_id=? ORDER BY rowid LIMIT 1", (chat_id,)
+    ).fetchone()
+    if r is None:
+        return None
+    return r["word"], r["meaning"]
+
+
+def word_learned(chat_id, word):
+    con = db()
+    con.execute("DELETE FROM word_queue WHERE chat_id=? AND word=?", (chat_id, word))
+    con.execute("INSERT OR IGNORE INTO words_done(chat_id, word) VALUES(?,?)", (chat_id, word))
+    con.commit()
+    mark_dirty()
+
+
+def word_retry(chat_id, word):
+    con = db()
+    row = con.execute(
+        "SELECT meaning FROM word_queue WHERE chat_id=? AND word=?", (chat_id, word)
+    ).fetchone()
+    if row is None:
+        return
+    con.execute("DELETE FROM word_queue WHERE chat_id=? AND word=?", (chat_id, word))
+    con.execute(
+        "INSERT INTO word_queue(chat_id, word, meaning) VALUES(?,?,?)", (chat_id, word, row["meaning"])
+    )
+    con.commit()
+    mark_dirty()
+
+
+def pending_words(chat_id):
+    """Сколько слов текущей темы ещё не заучено."""
+    ensure_words(chat_id)
+    topic = current_topic(chat_id)
+    topic_list = [w for w, _ in WEEKS[topic].get("words", [])]
+    con = db()
+    rows = con.execute("SELECT word FROM word_queue WHERE chat_id=?", (chat_id,)).fetchall()
+    pending = {r["word"] for r in rows}
+    left = [w for w in topic_list if w in pending]
+    return left, len(rows)
+
+
 # ---------- тексты ----------
 
 def fmt_today(chat_id):
     topic = current_topic(chat_id)
     wk = WEEKS[topic]
+    rwk = WEEKS[current_reading(chat_id)]
     lines = [
         f"<b>📈 Тема {topic} из {len(WEEKS)} — {wk['theme']}</b>",
         "",
@@ -393,16 +481,16 @@ def fmt_today(chat_id):
         "<b>🎤 Речь (10 мин)</b>",
         DAILY_SPEECH[date.today().weekday()],
         "",
-        "<b>📚 Кругозор (15–20 мин)</b>",
-        f"Читать: {wk['read']}",
+        "<b>📖 Чтение (15–20 мин, своим темпом)</b>",
+        f"Сейчас: {rwk['read']}",
     ]
-    if wk.get("watch"):
-        lines.append(f"Посмотреть: {wk['watch']}")
+    if rwk.get("watch"):
+        lines.append(f"По желанию: {rwk['watch']}")
     lines += [
         "",
         f"🎙 Вопрос для монолога: {day_question()}",
         "",
-        "Разделы темы и закрепление: /topic",
+        "Разделы темы: /topic • Слово для заучивания: /word",
     ]
     return "\n".join(lines)
 
@@ -411,27 +499,28 @@ def fmt_topic(chat_id):
     topic = current_topic(chat_id)
     wk = WEEKS[topic]
     sec = get_sections(chat_id, topic)
-    done_count = sum(sec[key] for key, _ in SECTION_KEYS)
+    left_words, queue_len = pending_words(chat_id)
+    rwk = WEEKS[current_reading(chat_id)]
     lines = [
         f"<b>Тема {topic} из {len(WEEKS)} — {wk['theme']}</b>",
         "",
         f"📈 Теория: {wk['task']}",
         f"Цель: {wk['task_result']}",
         "💰 Практика: сделки по теме на виртуальном счёте",
-        f"📖 Чтение: {wk['read']}",
+        f"📖 Читаю сейчас: {rwk['read']}",
+        f"🔤 Слова: {len(left_words)} из 5 темы ещё в работе (/word)",
         f"🎤 Навык речи: {wk['speech']}",
     ]
-    if wk.get("watch"):
-        lines.append(f"🎬 Посмотреть: {wk['watch']}")
-    if wk.get("words"):
-        lines.append("🔤 Слова темы: /words")
+    if rwk.get("watch"):
+        lines.append(f"🎬 По желанию: {rwk['watch']}")
     if wk.get("story"):
         lines.append(f"💡 История для разговора: {wk['story']}")
-    lines += ["", f"Закреплено разделов: {done_count} из {len(SECTION_KEYS)}"]
-    if done_count == len(SECTION_KEYS):
+    done_count = (1 if sec["theory"] else 0) + (1 if sec["practice"] else 0) + (0 if left_words else 1)
+    lines += ["", f"Закреплено: {done_count} из 3 (теория, практика, слова)"]
+    if done_count == 3:
         lines.append("📌 Тема закреплена! Открывай следующую: /next")
     else:
-        lines.append("Отмечай разделы кнопками ниже — тема закрепится, когда все четыре ✅")
+        lines.append("Теорию и практику отмечай кнопками ниже. Слова закроются сами — через /word.")
     return "\n".join(lines)
 
 
@@ -444,11 +533,14 @@ def fmt_report(chat_id):
     ).fetchone()["n"]
     topic = current_topic(chat_id)
     sec = get_sections(chat_id, topic)
-    done_sections = sum(sec[key] for key, _ in SECTION_KEYS)
+    left_words, queue_len = pending_words(chat_id)
+    done_sections = (1 if sec["theory"] else 0) + (1 if sec["practice"] else 0) + (0 if left_words else 1)
     lines = [
         "<b>📊 Прогресс</b>",
         f"🔥 Серия: {streak(chat_id)} дн. подряд",
-        f"Тема: {topic} из {len(WEEKS)}, разделов закреплено {done_sections}/{len(SECTION_KEYS)}",
+        f"Тема: {topic} из {len(WEEKS)}, закреплено {done_sections}/3",
+        f"Книга: {current_reading(chat_id)} из {len(WEEKS)}",
+        f"Слов в очереди на заучивание: {queue_len}",
         f"На этой неделе: трейдинг {counts['code']}, речь {counts['speech']}, кругозор {counts['mind']}",
         f"Всего дней с занятиями: {total}",
         f"Записей в дневнике: {diary_n}",
@@ -462,17 +554,18 @@ def fmt_report(chat_id):
 HELP = (
     "Привет! Я бот программы «Апгрейд».\n\n"
     "/today — задание дня\n"
-    "/topic — текущая тема и её разделы\n"
+    "/topic — текущая тема, разделы и книга\n"
     "/next — закрепить тему и открыть следующую\n"
+    "/word — слово для заучивания: используй и отметь кнопкой\n"
+    "/words — все слова темы\n"
     "/done — отметить выполненное за день\n"
-    "/words — слова темы с толкованием\n"
-    "/word — слово дня: использовать вживую\n"
     "/question — тема для монолога\n"
     "/story — факт для разговора\n"
-    "/report — серия дней и статистика\n"
+    "/report — серия дней, тема, книги, слова\n"
     "/month — испытание текущего блока\n"
     "/diary записать — строка в дневник (или просто пришли голосовое)\n\n"
-    "Дедлайнов нет: тема закрывается, когда закреплены все её разделы в /topic. "
+    "Дедлайнов нет. Книги идут очередью: прочитал — следующая сразу. "
+    "Слова вдалбливаются: не смог использовать — вернутся снова. "
     "Правило одно: не пропускать два дня подряд."
 )
 
@@ -496,9 +589,19 @@ def sections_markup(chat_id):
     topic = current_topic(chat_id)
     sec = get_sections(chat_id, topic)
     kb = types.InlineKeyboardMarkup(row_width=1)
-    for key, label in SECTION_KEYS:
+    for key, label in (("theory", "📈 Теория"), ("practice", "💰 Виртуальные сделки")):
         mark = "✅" if sec[key] else "⬜"
         kb.add(types.InlineKeyboardButton(text=f"{mark} {label}", callback_data=f"sec:{key}"))
+    kb.add(types.InlineKeyboardButton(text="📖 Прочитано — следующая книга", callback_data="read:done"))
+    return kb
+
+
+def word_markup():
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.row(
+        types.InlineKeyboardButton("✅ Использовал", callback_data="wq:ok"),
+        types.InlineKeyboardButton("🔁 Не даётся", callback_data="wq:retry"),
+    )
     return kb
 
 
@@ -522,16 +625,83 @@ def on_section(call):
     topic = current_topic(chat_id)
     before = get_sections(chat_id, topic)
     after = toggle_section(chat_id, topic, key)
-    label = dict(SECTION_KEYS)[key]
     bot.answer_callback_query(call.id, "Закреплено." if after[key] else "Снял отметку.")
     bot.edit_message_text(
         fmt_topic(chat_id), chat_id, call.message.message_id, reply_markup=sections_markup(chat_id)
     )
-    if all(after[key] for key, _ in SECTION_KEYS) and not all(before[key] for key, _ in SECTION_KEYS):
+    left_words, _ = pending_words(chat_id)
+    was_done = before["theory"] and before["practice"] and not left_words
+    now_done = after["theory"] and after["practice"] and not left_words
+    if now_done and not was_done:
         bot.send_message(
             chat_id,
             f"📌 Тема «{WEEKS[topic]['theme']}» закреплена! "
             "Практика на виртуальном счёте подтверждена — открывай следующую: /next",
+        )
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "read:done")
+def on_read(call):
+    chat_id = call.message.chat.id
+    if current_reading(chat_id) >= len(WEEKS):
+        bot.answer_callback_query(call.id, "Вся программа прочитана!")
+        bot.edit_message_text(
+            "📖 Это была последняя книга программы — дальше читай что душе угодно!",
+            chat_id, call.message.message_id,
+        )
+        return
+    idx = advance_reading(chat_id)
+    rwk = WEEKS[idx]
+    bot.answer_callback_query(call.id, "Прочитано!")
+    text = f"📖 Прочитано! Следующая книга:\n\n<b>{rwk['read']}</b>"
+    if rwk.get("watch"):
+        text += f"\n🎬 По желанию: {rwk['watch']}"
+    bot.edit_message_text(text, chat_id, call.message.message_id)
+    bot.send_message(
+        chat_id,
+        "📖 Книга отмечена. Продолжай в своём темпе — отметишь следующую в /topic.",
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("wq:"))
+def on_word(call):
+    action = call.data.split(":")[1]
+    chat_id = call.message.chat.id
+    first = first_pending(chat_id)
+    if first is None:
+        bot.answer_callback_query(call.id, "Очередь пуста")
+        bot.edit_message_text("🔤 Все слова темы заучены — красавчик!", chat_id, call.message.message_id)
+        return
+    word, meaning = first
+    nxt = None
+    if action == "ok":
+        word_learned(chat_id, word)
+        nxt = first_pending(chat_id)
+        bot.answer_callback_query(call.id, f"«{word}» — в актив!")
+        if nxt is None:
+            bot.edit_message_text(
+                f"✅ «{word}» — в актив.\n\n🔤 Все слова темы заучены! Раздел «Слова» закрыт.",
+                chat_id, call.message.message_id,
+            )
+            return
+        nw, nm = nxt
+        bot.edit_message_text(
+            f"✅ «{word}» — в актив!\n\nСледующее слово: <b>{nw}</b> — {nm}.\n"
+            "Используй его — потом жми кнопку.",
+            chat_id, call.message.message_id, reply_markup=word_markup(),
+        )
+    else:
+        word_retry(chat_id, word)
+        nxt = first_pending(chat_id)
+        bot.answer_callback_query(call.id, "Вернёмся позже")
+        if nxt is None:
+            bot.edit_message_text(f"🔁 «{word}» вернётся позже.", chat_id, call.message.message_id)
+            return
+        nw, nm = nxt
+        bot.edit_message_text(
+            f"🔁 «{word}» не сдалось — уходит в конец очереди и вернётся. Вдалбливаем до победы.\n\n"
+            f"Следующее слово: <b>{nw}</b> — {nm}.",
+            chat_id, call.message.message_id, reply_markup=word_markup(),
         )
 
 
@@ -572,13 +742,21 @@ def cmd_next(message):
     chat_id = message.chat.id
     topic = current_topic(chat_id)
     sec = get_sections(chat_id, topic)
-    missing = [label for key, label in SECTION_KEYS if not sec[key]]
+    left_words, _ = pending_words(chat_id)
+    missing = []
+    if not sec["theory"]:
+        missing.append("📈 Теория")
+    if not sec["practice"]:
+        missing.append("💰 Виртуальные сделки")
+    if left_words:
+        missing.append("🔤 слова: " + ", ".join(left_words))
     force = "force" in (message.text or "").lower()
     if missing and not force:
         bot.reply_to(
             message,
             "Тема ещё не закреплена, осталось:\n• " + "\n• ".join(missing)
-            + "\n\nОтметь разделы кнопками в /topic — или, если решил двигаться дальше, отправь /next force",
+            + "\n\nОтметь теорию и практику в /topic, слова заучь через /word — "
+            "или отправь /next force, если решил двигаться.",
         )
         return
     if topic >= len(WEEKS):
@@ -594,12 +772,29 @@ def cmd_next(message):
 
 @bot.message_handler(commands=["words"])
 def cmd_words(message):
-    words = topic_words(message.chat.id)
+    topic = current_topic(message.chat.id)
+    words = WEEKS[topic].get("words", [])
     if not words:
         bot.reply_to(message, "В этой теме слов нет.")
         return
     text = "<b>Слова темы:</b>\n" + "\n".join(f"• {word} — {meaning}" for word, meaning in words)
+    text += "\n\nЗаучивай через /word: использовал — кнопка, не даётся — вернётся позже."
     bot.reply_to(message, text)
+
+
+@bot.message_handler(commands=["word"])
+def cmd_word(message):
+    first = first_pending(message.chat.id)
+    if first is None:
+        bot.reply_to(message, "🔤 Все слова темы заучены! Раздел «Слова» закрыт.")
+        return
+    word, meaning = first
+    bot.send_message(
+        message.chat.id,
+        f"🔤 Слово: <b>{word}</b> — {meaning}.\n"
+        "Используй его сегодня вживую или в монологе — потом жми кнопку.",
+        reply_markup=word_markup(),
+    )
 
 
 @bot.message_handler(commands=["story"])
@@ -638,23 +833,6 @@ def cmd_diary(message):
     bot.reply_to(message, "📓 Записал.")
 
 
-# ---------- слово дня ----------
-
-
-@bot.message_handler(commands=["word"])
-def cmd_word(message):
-    words = topic_words(message.chat.id)
-    if not words:
-        bot.reply_to(message, "В этой теме слов нет.")
-        return
-    word, meaning = words[date.today().day % len(words)]
-    bot.reply_to(
-        message,
-        f"🔤 Слово дня: <b>{word}</b> — {meaning}.\n"
-        "Задача: использовать его сегодня вживую, а не просто запомнить.",
-    )
-
-
 # ---------- голосовые сообщения ----------
 
 @bot.message_handler(content_types=["voice"])
@@ -679,7 +857,7 @@ def on_voice(message):
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def any_text(message):
-    bot.reply_to(message, "Команды: /today, /topic, /next, /report — или нажми кнопку «/» слева от поля ввода")
+    bot.reply_to(message, "Команды: /today, /topic, /word, /next — или нажми кнопку «/» слева от поля ввода")
 
 
 # ---------- утреннее напоминание ----------
@@ -693,12 +871,14 @@ def morning_msg(chat_id):
     topic = current_topic(chat_id)
     wk = WEEKS[topic]
     lines = [f"☀️ Доброе утро. Тема {topic}: {wk['theme']}."]
-    words = wk.get("words")
-    if words:
-        word, meaning = words[date.today().day % len(words)]
-        lines.append(f"Слово дня: {word} — {meaning}.")
-    lines.append("Задания дня: /today, разделы темы: /topic")
-    return "\n".join(lines)
+    first = first_pending(chat_id)
+    if first:
+        word, meaning = first
+        lines.append(f"Слово дня: {word} — {meaning}.\nИспользуй и отметь кнопкой ниже.")
+    else:
+        lines.append("Все слова темы заучены — красавчик!")
+    lines.append("Задания дня: /today, разделы: /topic")
+    return "\n".join(lines), first is not None
 
 
 def morning_loop():
@@ -711,7 +891,8 @@ def morning_loop():
                 sent = now.date()
                 for chat_id in all_chats():
                     try:
-                        bot.send_message(chat_id, morning_msg(chat_id))
+                        text, has_words = morning_msg(chat_id)
+                        bot.send_message(chat_id, text, reply_markup=word_markup() if has_words else None)
                     except Exception:
                         pass
         except Exception:
@@ -725,14 +906,14 @@ def setup_commands():
         bot.set_my_commands(
             [
                 types.BotCommand("today", "задание дня"),
-                types.BotCommand("topic", "текущая тема и разделы"),
+                types.BotCommand("topic", "тема, разделы и книга"),
                 types.BotCommand("next", "закрепить тему и открыть следующую"),
+                types.BotCommand("word", "слово для заучивания"),
+                types.BotCommand("words", "все слова темы"),
                 types.BotCommand("done", "отметить выполненное за день"),
-                types.BotCommand("words", "слова темы"),
-                types.BotCommand("word", "слово дня"),
                 types.BotCommand("question", "тема для монолога"),
                 types.BotCommand("story", "факт для разговора"),
-                types.BotCommand("report", "серия дней и статистика"),
+                types.BotCommand("report", "серия дней, книги, слова"),
                 types.BotCommand("month", "испытание блока"),
                 types.BotCommand("diary", "записать в дневник"),
                 types.BotCommand("help", "все команды"),
@@ -788,9 +969,7 @@ if __name__ == "__main__":
         print("keepalive on:", WEB_URL)
     print("Bot is running. Press Ctrl+C to stop.")
     # 409 (конфликт за токен) и 401 (кривой токен) больше не убивают процесс:
-    # после рестарта Render висящий запрос Telegram живёт ещё до минуты, и бот,
-    # который умирает от 409, попадает в карусель «перезапуск → 409 → смерть».
-    # Вместо этого — подождать и переподключиться.
+    # ждём минуту и переподключаемся, пока висящий запрос Telegram не истечёт.
     while True:
         try:
             bot.infinity_polling(skip_pending=True)
