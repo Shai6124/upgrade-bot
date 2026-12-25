@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Апгрейд-бот — ежедневные задания программы развития.
+Апгрейд-бот, версия 3: трейдинг, темы без дедлайнов, разделы с закреплением.
 
 Запуск: заполни .env (см. README.md) и выполни `python bot.py`.
 """
@@ -75,6 +75,14 @@ def db():
                chat_id INTEGER, ts TEXT, kind TEXT, text TEXT)"""
     )
     con.execute("CREATE TABLE IF NOT EXISTS chats(chat_id INTEGER PRIMARY KEY, created TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS topic(chat_id INTEGER PRIMARY KEY, idx INTEGER)")
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS sections(
+               chat_id INTEGER, topic INTEGER,
+               theory INTEGER DEFAULT 0, practice INTEGER DEFAULT 0,
+               reading INTEGER DEFAULT 0, words INTEGER DEFAULT 0,
+               PRIMARY KEY(chat_id, topic))"""
+    )
     con.commit()
     return con
 
@@ -110,6 +118,40 @@ def diary_add(chat_id, kind, text):
     )
     con.commit()
     mark_dirty()
+
+
+def done_map(chat_id):
+    con = db()
+    rows = con.execute(
+        "SELECT date, code+speech+mind AS total FROM progress WHERE chat_id=?", (chat_id,)
+    ).fetchall()
+    return {r["date"]: r["total"] > 0 for r in rows}
+
+
+def streak(chat_id):
+    done = done_map(chat_id)
+    day = date.today()
+    if not done.get(day.isoformat()):
+        day -= timedelta(days=1)
+    n = 0
+    while done.get(day.isoformat()):
+        n += 1
+        day -= timedelta(days=1)
+    return n
+
+
+def week_counts(chat_id):
+    monday = date.today() - timedelta(days=date.today().weekday())
+    con = db()
+    rows = con.execute(
+        "SELECT code, speech, mind FROM progress WHERE chat_id=? AND date>=?",
+        (chat_id, monday.isoformat()),
+    ).fetchall()
+    return {
+        "code": sum(r["code"] for r in rows),
+        "speech": sum(r["speech"] for r in rows),
+        "mind": sum(r["mind"] for r in rows),
+    }
 
 
 # ---------- облако: бэкапы прогресса ----------
@@ -269,54 +311,65 @@ def backup_loop():
             print("backup failed:", e)
 
 
-def done_map(chat_id):
+# ---------- темы и разделы (дедлайнов нет) ----------
+
+SECTION_KEYS = (
+    ("theory", "📈 Теория"),
+    ("practice", "💰 Виртуальные сделки"),
+    ("reading", "📖 Чтение"),
+    ("words", "🔤 Слова"),
+)
+
+
+def current_topic(chat_id):
     con = db()
-    rows = con.execute(
-        "SELECT date, code+speech+mind AS total FROM progress WHERE chat_id=?", (chat_id,)
-    ).fetchall()
-    return {r["date"]: r["total"] > 0 for r in rows}
+    r = con.execute("SELECT idx FROM topic WHERE chat_id=?", (chat_id,)).fetchone()
+    if r is None:
+        return 1
+    return max(1, min(r["idx"], len(WEEKS)))
 
 
-def streak(chat_id):
-    done = done_map(chat_id)
-    day = date.today()
-    if not done.get(day.isoformat()):
-        day -= timedelta(days=1)
-    n = 0
-    while done.get(day.isoformat()):
-        n += 1
-        day -= timedelta(days=1)
-    return n
-
-
-def week_counts(chat_id):
-    monday = date.today() - timedelta(days=date.today().weekday())
+def set_topic(chat_id, idx):
     con = db()
-    rows = con.execute(
-        "SELECT code, speech, mind FROM progress WHERE chat_id=? AND date>=?",
-        (chat_id, monday.isoformat()),
-    ).fetchall()
-    return {
-        "code": sum(r["code"] for r in rows),
-        "speech": sum(r["speech"] for r in rows),
-        "mind": sum(r["mind"] for r in rows),
-    }
+    con.execute("INSERT OR REPLACE INTO topic(chat_id, idx) VALUES(?,?)", (chat_id, idx))
+    con.commit()
+    mark_dirty()
 
 
-# ---------- недели и расписание ----------
+def get_sections(chat_id, topic):
+    con = db()
+    r = con.execute(
+        "SELECT * FROM sections WHERE chat_id=? AND topic=?", (chat_id, topic)
+    ).fetchone()
+    base = {"theory": 0, "practice": 0, "reading": 0, "words": 0}
+    if r is None:
+        return base
+    for key in base:
+        base[key] = r[key]
+    return base
 
-def week_index(today=None):
-    start = date.fromisoformat(START_DATE)
-    today = today or date.today()
-    if today < start:
-        return 0
-    return min((today - start).days // 7 + 1, 26)
+
+def toggle_section(chat_id, topic, key):
+    cur = get_sections(chat_id, topic)
+    new = dict(cur)
+    new[key] = 0 if cur[key] else 1
+    con = db()
+    con.execute(
+        """INSERT OR REPLACE INTO sections(chat_id, topic, theory, practice, reading, words)
+           VALUES(?,?,?,?,?,?)""",
+        (chat_id, topic, new["theory"], new["practice"], new["reading"], new["words"]),
+    )
+    con.commit()
+    mark_dirty()
+    return new
 
 
-def month_of(week):
-    if week <= 0:
-        return 0
-    return min(6, (week - 1) // 4 + 1)
+def topic_words(chat_id):
+    return WEEKS[current_topic(chat_id)].get("words", [])
+
+
+def challenge_of(chat_id):
+    return CHALLENGES.get(min(6, (current_topic(chat_id) - 1) // 4 + 1))
 
 
 def day_question():
@@ -325,53 +378,60 @@ def day_question():
     return MONOLOGUE_QUESTIONS[idx % len(MONOLOGUE_QUESTIONS)]
 
 
-def week_words():
-    return WEEKS[week_index()].get("words", [])
-
-
 # ---------- тексты ----------
 
-def fmt_today():
-    week = week_index()
-    wk = WEEKS[week]
+def fmt_today(chat_id):
+    topic = current_topic(chat_id)
+    wk = WEEKS[topic]
     lines = [
-        f"<b>📅 Неделя {week} · {wk['dates']} — {wk['theme']}</b>",
+        f"<b>📈 Тема {topic} из {len(WEEKS)} — {wk['theme']}</b>",
         "",
-        "<b>💻 Код (30 мин)</b>",
-        wk["code"],
-        f"Цель: {wk['code_result']}",
+        "<b>📈 Трейдинг (30 мин)</b>",
+        wk["task"],
+        f"Цель: {wk['task_result']}",
         "",
         "<b>🎤 Речь (10 мин)</b>",
         DAILY_SPEECH[date.today().weekday()],
-        f"Навык недели: {wk['speech']}",
         "",
         "<b>📚 Кругозор (15–20 мин)</b>",
         f"Читать: {wk['read']}",
     ]
     if wk.get("watch"):
         lines.append(f"Посмотреть: {wk['watch']}")
-    if wk.get("words"):
-        lines.append("Слова недели: /words")
-    lines += ["", f"🎙 Вопрос для монолога: {day_question()}"]
+    lines += [
+        "",
+        f"🎙 Вопрос для монолога: {day_question()}",
+        "",
+        "Разделы темы и закрепление: /topic",
+    ]
     return "\n".join(lines)
 
 
-def fmt_week(week):
-    wk = WEEKS[week]
+def fmt_topic(chat_id):
+    topic = current_topic(chat_id)
+    wk = WEEKS[topic]
+    sec = get_sections(chat_id, topic)
+    done_count = sum(sec[key] for key, _ in SECTION_KEYS)
     lines = [
-        f"<b>Неделя {week} · {wk['dates']} — {wk['theme']}</b>",
+        f"<b>Тема {topic} из {len(WEEKS)} — {wk['theme']}</b>",
         "",
-        f"💻 Код: {wk['code']}",
-        f"Цель: {wk['code_result']}",
-        f"🎤 Навык недели: {wk['speech']}",
-        f"📚 Читать: {wk['read']}",
+        f"📈 Теория: {wk['task']}",
+        f"Цель: {wk['task_result']}",
+        "💰 Практика: сделки по теме на виртуальном счёте",
+        f"📖 Чтение: {wk['read']}",
+        f"🎤 Навык речи: {wk['speech']}",
     ]
     if wk.get("watch"):
         lines.append(f"🎬 Посмотреть: {wk['watch']}")
+    if wk.get("words"):
+        lines.append("🔤 Слова темы: /words")
     if wk.get("story"):
         lines.append(f"💡 История для разговора: {wk['story']}")
-    if wk.get("words"):
-        lines.append("🔤 Слова недели: /words")
+    lines += ["", f"Закреплено разделов: {done_count} из {len(SECTION_KEYS)}"]
+    if done_count == len(SECTION_KEYS):
+        lines.append("📌 Тема закреплена! Открывай следующую: /next")
+    else:
+        lines.append("Отмечай разделы кнопками ниже — тема закрепится, когда все четыре ✅")
     return "\n".join(lines)
 
 
@@ -382,47 +442,63 @@ def fmt_report(chat_id):
     diary_n = con.execute(
         "SELECT COUNT(*) AS n FROM diary WHERE chat_id=?", (chat_id,)
     ).fetchone()["n"]
+    topic = current_topic(chat_id)
+    sec = get_sections(chat_id, topic)
+    done_sections = sum(sec[key] for key, _ in SECTION_KEYS)
     lines = [
         "<b>📊 Прогресс</b>",
         f"🔥 Серия: {streak(chat_id)} дн. подряд",
-        f"На этой неделе: код {counts['code']}, речь {counts['speech']}, кругозор {counts['mind']}",
+        f"Тема: {topic} из {len(WEEKS)}, разделов закреплено {done_sections}/{len(SECTION_KEYS)}",
+        f"На этой неделе: трейдинг {counts['code']}, речь {counts['speech']}, кругозор {counts['mind']}",
         f"Всего дней с занятиями: {total}",
         f"Записей в дневнике: {diary_n}",
     ]
-    challenge = CHALLENGES.get(month_of(week_index()))
+    challenge = challenge_of(chat_id)
     if challenge:
-        lines += ["", f"🏆 Испытание месяца: {challenge}"]
+        lines += ["", f"🏆 Испытание блока: {challenge}"]
     return "\n".join(lines)
 
 
 HELP = (
     "Привет! Я бот программы «Апгрейд».\n\n"
     "/today — задание дня\n"
-    "/done — отметить выполненное\n"
-    "/week — тема недели\n"
-    "/words — слова недели с толкованием\n"
-    "/word — слово дня: использовать вживую, а не запомнить\n"
-    "/story — факт для разговора\n"
+    "/topic — текущая тема и её разделы\n"
+    "/next — закрепить тему и открыть следующую\n"
+    "/done — отметить выполненное за день\n"
+    "/words — слова темы с толкованием\n"
+    "/word — слово дня: использовать вживую\n"
     "/question — тема для монолога\n"
-    "/diary записать — строка в дневник (или просто пришли голосовое)\n"
-    "/report — прогресс и серия дней\n"
-    "/month — испытание текущего месяца\n\n"
-    "Главное правило: не пропускать два дня подряд."
+    "/story — факт для разговора\n"
+    "/report — серия дней и статистика\n"
+    "/month — испытание текущего блока\n"
+    "/diary записать — строка в дневник (или просто пришли голосовое)\n\n"
+    "Дедлайнов нет: тема закрывается, когда закреплены все её разделы в /topic. "
+    "Правило одно: не пропускать два дня подряд."
 )
 
 
-# ---------- клавиатура отметок ----------
+# ---------- клавиатуры ----------
 
 def done_markup(chat_id):
     row = get_row(chat_id, date.today())
     kb = types.InlineKeyboardMarkup(row_width=1)
     for task, emoji, label in (
-        ("code", "💻", "Код"),
+        ("code", "📈", "Трейдинг"),
         ("speech", "🎤", "Речь"),
         ("mind", "📚", "Кругозор"),
     ):
         mark = "✅" if row[task] else "⬜"
         kb.add(types.InlineKeyboardButton(text=f"{mark} {emoji} {label}", callback_data=f"toggle:{task}"))
+    return kb
+
+
+def sections_markup(chat_id):
+    topic = current_topic(chat_id)
+    sec = get_sections(chat_id, topic)
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for key, label in SECTION_KEYS:
+        mark = "✅" if sec[key] else "⬜"
+        kb.add(types.InlineKeyboardButton(text=f"{mark} {label}", callback_data=f"sec:{key}"))
     return kb
 
 
@@ -437,6 +513,26 @@ def on_toggle(call):
     bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=done_markup(chat_id))
     if all(after.values()) and not all(before.values()):
         bot.send_message(chat_id, f"🔥 День закрыт! Серия: {streak(chat_id)} дн. подряд.")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("sec:"))
+def on_section(call):
+    key = call.data.split(":")[1]
+    chat_id = call.message.chat.id
+    topic = current_topic(chat_id)
+    before = get_sections(chat_id, topic)
+    after = toggle_section(chat_id, topic, key)
+    label = dict(SECTION_KEYS)[key]
+    bot.answer_callback_query(call.id, "Закреплено." if after[key] else "Снял отметку.")
+    bot.edit_message_text(
+        fmt_topic(chat_id), chat_id, call.message.message_id, reply_markup=sections_markup(chat_id)
+    )
+    if all(after[key] for key, _ in SECTION_KEYS) and not all(before[key] for key, _ in SECTION_KEYS):
+        bot.send_message(
+            chat_id,
+            f"📌 Тема «{WEEKS[topic]['theme']}» закреплена! "
+            "Практика на виртуальном счёте подтверждена — открывай следующую: /next",
+        )
 
 
 # ---------- команды ----------
@@ -454,7 +550,9 @@ def cmd_start(message):
 
 @bot.message_handler(commands=["today"])
 def cmd_today(message):
-    bot.send_message(message.chat.id, fmt_today(), reply_markup=done_markup(message.chat.id))
+    bot.send_message(
+        message.chat.id, fmt_today(message.chat.id), reply_markup=done_markup(message.chat.id)
+    )
 
 
 @bot.message_handler(commands=["done"])
@@ -462,24 +560,51 @@ def cmd_done(message):
     bot.send_message(message.chat.id, "Что уже сделано сегодня?", reply_markup=done_markup(message.chat.id))
 
 
-@bot.message_handler(commands=["week"])
-def cmd_week(message):
-    bot.reply_to(message, fmt_week(week_index()))
+@bot.message_handler(commands=["topic", "week"])
+def cmd_topic(message):
+    bot.send_message(
+        message.chat.id, fmt_topic(message.chat.id), reply_markup=sections_markup(message.chat.id)
+    )
+
+
+@bot.message_handler(commands=["next"])
+def cmd_next(message):
+    chat_id = message.chat.id
+    topic = current_topic(chat_id)
+    sec = get_sections(chat_id, topic)
+    missing = [label for key, label in SECTION_KEYS if not sec[key]]
+    force = "force" in (message.text or "").lower()
+    if missing and not force:
+        bot.reply_to(
+            message,
+            "Тема ещё не закреплена, осталось:\n• " + "\n• ".join(missing)
+            + "\n\nОтметь разделы кнопками в /topic — или, если решил двигаться дальше, отправь /next force",
+        )
+        return
+    if topic >= len(WEEKS):
+        bot.reply_to(message, "Это была последняя тема — экзамен сдан! Время второго сезона 🙂")
+        return
+    set_topic(chat_id, topic + 1)
+    bot.send_message(
+        chat_id,
+        f"✅ Тема «{WEEKS[topic]['theme']}» закрыта. Новая тема:\n\n{fmt_topic(chat_id)}",
+        reply_markup=sections_markup(chat_id),
+    )
 
 
 @bot.message_handler(commands=["words"])
 def cmd_words(message):
-    words = week_words()
+    words = topic_words(message.chat.id)
     if not words:
-        bot.reply_to(message, "На этой неделе слов нет.")
+        bot.reply_to(message, "В этой теме слов нет.")
         return
-    text = "<b>Слова недели:</b>\n" + "\n".join(f"• {word} — {meaning}" for word, meaning in words)
+    text = "<b>Слова темы:</b>\n" + "\n".join(f"• {word} — {meaning}" for word, meaning in words)
     bot.reply_to(message, text)
 
 
 @bot.message_handler(commands=["story"])
 def cmd_story(message):
-    story = WEEKS[week_index()].get("story") or "—"
+    story = WEEKS[current_topic(message.chat.id)].get("story") or "—"
     bot.reply_to(message, f"💡 {story}")
 
 
@@ -490,11 +615,11 @@ def cmd_question(message):
 
 @bot.message_handler(commands=["month"])
 def cmd_month(message):
-    challenge = CHALLENGES.get(month_of(week_index()))
+    challenge = challenge_of(message.chat.id)
     if challenge:
-        bot.reply_to(message, f"🏆 Испытание месяца: {challenge}")
+        bot.reply_to(message, f"🏆 Испытание блока: {challenge}")
     else:
-        bot.reply_to(message, "Программа ещё не началась — идёт подготовительная неделя.")
+        bot.reply_to(message, "Испытание появится, когда начнёшь первую тему: /topic")
 
 
 @bot.message_handler(commands=["report"])
@@ -507,7 +632,7 @@ def cmd_diary(message):
     parts = (message.text or "").split(maxsplit=1)
     rest = parts[1].strip() if len(parts) > 1 else ""
     if not rest:
-        bot.reply_to(message, "Пример: /diary сегодня было тяжело, но код осилил")
+        bot.reply_to(message, "Пример: /diary сегодня рынок стоял раком, но чек-лист я не нарушил")
         return
     diary_add(message.chat.id, "запись", rest)
     bot.reply_to(message, "📓 Записал.")
@@ -518,9 +643,9 @@ def cmd_diary(message):
 
 @bot.message_handler(commands=["word"])
 def cmd_word(message):
-    words = week_words()
+    words = topic_words(message.chat.id)
     if not words:
-        bot.reply_to(message, "На этой неделе слов нет.")
+        bot.reply_to(message, "В этой теме слов нет.")
         return
     word, meaning = words[date.today().day % len(words)]
     bot.reply_to(
@@ -554,7 +679,7 @@ def on_voice(message):
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def any_text(message):
-    bot.reply_to(message, "Команды: /today, /done, /report, /help")
+    bot.reply_to(message, "Команды: /today, /topic, /next, /report — или нажми кнопку «/» слева от поля ввода")
 
 
 # ---------- утреннее напоминание ----------
@@ -564,15 +689,15 @@ def all_chats():
     return [r["chat_id"] for r in con.execute("SELECT chat_id FROM chats").fetchall()]
 
 
-def morning_msg():
-    week = week_index()
-    wk = WEEKS[week]
-    lines = [f"☀️ Доброе утро. Неделя {week}: {wk['theme']}."]
+def morning_msg(chat_id):
+    topic = current_topic(chat_id)
+    wk = WEEKS[topic]
+    lines = [f"☀️ Доброе утро. Тема {topic}: {wk['theme']}."]
     words = wk.get("words")
     if words:
-        en, ru = words[date.today().day % len(words)]
-        lines.append(f"Слово дня: {en} — {ru}.")
-    lines.append("Задания дня: /today")
+        word, meaning = words[date.today().day % len(words)]
+        lines.append(f"Слово дня: {word} — {meaning}.")
+    lines.append("Задания дня: /today, разделы темы: /topic")
     return "\n".join(lines)
 
 
@@ -584,18 +709,43 @@ def morning_loop():
             now = datetime.now(TZ)
             if now.strftime("%H:%M") == MORNING_TIME and now.date() != sent:
                 sent = now.date()
-                text = morning_msg()
                 for chat_id in all_chats():
                     try:
-                        bot.send_message(chat_id, text)
+                        bot.send_message(chat_id, morning_msg(chat_id))
                     except Exception:
                         pass
         except Exception:
             pass
 
 
+# ---------- меню команд (чтобы не вводить руками) ----------
+
+def setup_commands():
+    try:
+        bot.set_my_commands(
+            [
+                types.BotCommand("today", "задание дня"),
+                types.BotCommand("topic", "текущая тема и разделы"),
+                types.BotCommand("next", "закрепить тему и открыть следующую"),
+                types.BotCommand("done", "отметить выполненное за день"),
+                types.BotCommand("words", "слова темы"),
+                types.BotCommand("word", "слово дня"),
+                types.BotCommand("question", "тема для монолога"),
+                types.BotCommand("story", "факт для разговора"),
+                types.BotCommand("report", "серия дней и статистика"),
+                types.BotCommand("month", "испытание блока"),
+                types.BotCommand("diary", "записать в дневник"),
+                types.BotCommand("help", "все команды"),
+            ]
+        )
+    except Exception as e:
+        print("set_my_commands failed:", e)
+
+
+# ---------- веб-порт для хостинга ----------
+
 def web_loop():
-    """Хостинги вроде Hugging Face Spaces ждут открытый порт — держим простой HTTP-ответ."""
+    """Хостинги вроде Render ждут открытый порт — держим простой HTTP-ответ."""
     port = int(os.environ.get("PORT", "7860"))
 
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -629,6 +779,7 @@ def keepalive_loop():
 if __name__ == "__main__":
     cloud_init()
     cloud_restore()
+    setup_commands()
     threading.Thread(target=web_loop, daemon=True).start()
     threading.Thread(target=morning_loop, daemon=True).start()
     threading.Thread(target=backup_loop, daemon=True).start()
