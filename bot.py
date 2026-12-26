@@ -23,7 +23,7 @@ from datetime import date, datetime, timedelta, timezone
 import telebot
 from telebot import types
 
-from curriculum import WEEKS, learn_url
+from curriculum import WEEKS, learn_url, stepik_url
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "upgrade.db")
@@ -471,7 +471,12 @@ def fmt_topic(chat_id):
     ]
     if rwk.get("watch"):
         lines.append(f"🎬 По желанию: {rwk['watch']}")
-    lines += ["", "Закрепление: теория ✅ + практика ✅ — и /next"]
+    lines += [
+        "",
+        'База знаний: <a href="https://academy.binance.com/ru">Binance Academy</a> — бесплатно, статьи и курсы',
+        "",
+        "Закрепление: теория ✅ + практика ✅ — и /next",
+    ]
     if sec["theory"] and sec["practice"]:
         lines.append("📌 Тема закреплена! Открывай следующую: /next")
     return "\n".join(lines)
@@ -533,7 +538,8 @@ def sections_markup(chat_id):
         mark = "✅" if sec[key] else "⬜"
         kb.add(types.InlineKeyboardButton(text=f"{mark} {label}", callback_data=f"sec:{key}"))
     kb.add(
-        types.InlineKeyboardButton(text="🎥 Обучалка по теме", url=learn_url(wk)),
+        types.InlineKeyboardButton(text="🎥 Видео по теме", url=learn_url(wk)),
+        types.InlineKeyboardButton(text="📝 Курсы с тестами", url=stepik_url(wk)),
         types.InlineKeyboardButton(text="📖 Прочитано — следующая книга", callback_data="read:done"),
     )
     return kb

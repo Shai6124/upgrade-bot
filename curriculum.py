@@ -10,9 +10,15 @@ import urllib.parse
 
 
 def learn_url(topic_wk):
-    """Кнопка «Обучалка»: готовая подборка видео по теме."""
+    """Кнопка «Видео по теме»: готовая подборка видео по теме."""
     query = urllib.parse.quote(topic_wk["learn"])
     return "https://www.youtube.com/results?search_query=" + query
+
+
+def stepik_url(topic_wk):
+    """Кнопка «Курсы с тестами»: бесплатные курсы со встроенными проверками."""
+    query = urllib.parse.quote(topic_wk["learn"])
+    return "https://stepik.org/search?q=" + query
 
 
 WEEKS = {
